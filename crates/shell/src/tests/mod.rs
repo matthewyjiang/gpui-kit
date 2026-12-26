@@ -6,6 +6,7 @@
 //! talks to itself; a test asserting on them is not a reason for an application
 //! to be able to see them.
 
+#[cfg(feature = "jit")]
 mod benchmark;
 mod depth;
 mod dock;

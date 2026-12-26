@@ -1,5 +1,5 @@
-//! `rquickjs_jit` without the JIT: the interpreter alone, for a page, which
-//! can't run native code.
+//! `rquickjs_jit` without the JIT: the interpreter alone, for a build without
+//! the `jit` feature, and for a page, which can't run native code.
 
 use std::ops::Deref;
 

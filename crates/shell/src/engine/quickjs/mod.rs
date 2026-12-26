@@ -23,7 +23,7 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow};
 use gpui::{App, AppContext as _, ClickEvent, Entity, Global, Subscription, WeakEntity, Window};
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", not(feature = "jit")))]
 use interpreter as rquickjs_jit;
 use rquickjs::{
     Array, Context as JsContext, Ctx, Error as JsError, Exception, FromJs, Function, Object,
@@ -244,7 +244,7 @@ mod retained_component_state_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "jit"))]
 mod jit_suspension_tests {
     use super::*;
 
@@ -1085,7 +1085,7 @@ mod dock_api;
 mod entity_api;
 pub(crate) mod host;
 mod host_modules;
-#[cfg(target_family = "wasm")]
+#[cfg(any(target_family = "wasm", not(feature = "jit")))]
 mod interpreter;
 pub(crate) mod js_error;
 mod overlay;
@@ -1680,7 +1680,7 @@ impl ShellRuntime {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "jit"))]
     pub(crate) fn new_isolated_interpreter() -> Result<Rc<Self>> {
         let js_runtime = JitRuntime::builder()
             .build_interpreter()
@@ -2129,7 +2129,7 @@ impl ShellRuntime {
 
     /// Returns JIT diagnostic counters for the real-process acceptance
     /// benchmark.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "jit"))]
     pub(crate) fn jit_metrics_for_benchmark(&self) -> rquickjs_jit::JitMetrics {
         self.js_runtime.metrics()
     }
@@ -12463,7 +12463,7 @@ export default class BrokenChild extends View {
 
 #[cfg(test)]
 mod reserved_element_method_tests {
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, feature = "jit"))]
     #[test]
     fn debug_runtimes_stay_on_the_interpreter_tier() {
         let config = super::shell_jit_config().expect("JIT configuration");

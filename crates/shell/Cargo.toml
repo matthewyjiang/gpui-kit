@@ -37,7 +37,7 @@ gpui-fast = [
     "gpui-kit/gpui-fast",
     "gpui-webview?/gpui-fast",
 ]
-default = ["gpui-pre", "quickjs", "components", "webview"]
+default = ["gpui-pre", "quickjs", "jit", "components", "webview"]
 # The `gpui-component` catalog (`gpui_shell::components`), which scripts import
 # as `"gpui-component"`. Without it the runtime binds `gpui-base` only and does
 # not depend on the styled component library at all.
@@ -52,11 +52,13 @@ webview = ["components", "gpui-fast", "dep:gpui-webview", "dep:wry"]
 # so a second one can be added without the seam having to be invented first.
 quickjs = [
     "dep:rquickjs",
-    "dep:rquickjs-jit",
     "dep:quickjs-jit-stdlib",
     "dep:reqwest",
     "dep:tungstenite",
 ]
+# Compile hot script functions to native code. Without it, and always in a
+# browser, scripts run in QuickJS's interpreter and Cranelift isn't built.
+jit = ["quickjs", "dep:rquickjs-jit"]
 
 [dependencies]
 gpui = { workspace = true, optional = true }
