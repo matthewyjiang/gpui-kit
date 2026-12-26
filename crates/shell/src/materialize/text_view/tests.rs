@@ -59,7 +59,7 @@ fn fetch(
     client: Arc<dyn HttpClient>,
     capabilities: Capabilities,
 ) -> Result<Vec<u8>, ImageCacheError> {
-    smol::block_on(request_image(
+    futures_lite::future::block_on(request_image(
         client,
         capabilities,
         reqwest::Url::parse("https://images.example/image.png").unwrap(),
@@ -101,7 +101,8 @@ fn document_image_urls_obey_get_grants() {
         if let Ok(parsed) = reqwest::Url::parse(url) {
             let (client, requests) = recording_client(|_| png_response());
             assert_eq!(
-                smol::block_on(request_image(client, exact.clone(), parsed)).is_ok(),
+                futures_lite::future::block_on(request_image(client, exact.clone(), parsed))
+                    .is_ok(),
                 allowed,
                 "{url}",
             );

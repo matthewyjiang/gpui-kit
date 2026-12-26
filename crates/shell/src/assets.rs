@@ -21,6 +21,8 @@ use std::{
     path::PathBuf,
 };
 
+#[cfg(target_family = "wasm")]
+use crate::web::cap_std;
 use cap_std::{ambient_authority, fs::Dir};
 use gpui::{AssetSource, SharedString};
 

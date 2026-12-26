@@ -75,6 +75,7 @@ pub use input_tokens::{
 /// The `gpui-component` catalog, behind the `components` feature.
 #[cfg(feature = "components")]
 pub mod components;
+#[cfg_attr(target_family = "wasm", path = "web/dependencies.rs")]
 pub(crate) mod dependencies;
 pub mod dock;
 mod drag_paths;
@@ -82,6 +83,7 @@ pub use drag_paths::DraggedPaths;
 pub(crate) mod engine;
 pub(crate) mod entities;
 pub(crate) mod error;
+#[cfg(not(target_family = "wasm"))]
 pub mod host;
 pub mod host_modules;
 pub(crate) mod materialize;
@@ -106,6 +108,8 @@ mod typings;
 pub(crate) mod value;
 pub mod view;
 pub(crate) mod watch;
+#[cfg(target_family = "wasm")]
+mod web;
 
 pub use anyhow;
 pub use assets::AppAssets;

@@ -33,6 +33,8 @@
 //! become awaitable is still open, and is the only synchronous write left.
 
 use crate::engine::quickjs::js_error;
+#[cfg(target_family = "wasm")]
+use crate::web::cap_std;
 use std::{
     path::{Path, PathBuf},
     rc::Rc,

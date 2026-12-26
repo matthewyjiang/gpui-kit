@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use futures_lite::AsyncReadExt as _;
 use gpui::{
     App, Asset, Bounds, Element, ElementId, GlobalElementId, ImageCacheError, ImageSource,
     InspectorElementId, IntoElement, LayoutId, Pixels, RenderImage, SharedString, SharedUri,
@@ -19,7 +20,6 @@ use gpui::{
 };
 use gpui_base::TextView;
 use image::AnimationDecoder as _;
-use smol::io::AsyncReadExt as _;
 
 use crate::{Capabilities, capability::is_openable_url, policy::Policy};
 
@@ -158,7 +158,7 @@ impl Asset for DocumentImage {
         async move {
             let capabilities = capabilities.ok_or_else(denied_image)?;
             let url = image_url(&capabilities, uri.as_ref())?;
-            smol::future::race(
+            futures_lite::future::race(
                 async move {
                     let bytes = request_image(client, capabilities, url).await?;
                     decode_image(bytes, renderer)
@@ -182,11 +182,11 @@ fn denied_image() -> ImageCacheError {
     )
 }
 
-fn image_url(capabilities: &Capabilities, value: &str) -> Result<reqwest::Url, ImageCacheError> {
+fn image_url(capabilities: &Capabilities, value: &str) -> Result<url::Url, ImageCacheError> {
     if !is_openable_url(value) {
         return Err(denied_image());
     }
-    let url = reqwest::Url::parse(value).map_err(|_| denied_image())?;
+    let url = url::Url::parse(value).map_err(|_| denied_image())?;
     // Do not turn document-supplied userinfo into implicit HTTP credentials.
     if !url.username().is_empty() || url.password().is_some() {
         return Err(denied_image());
@@ -206,7 +206,7 @@ fn image_url(capabilities: &Capabilities, value: &str) -> Result<reqwest::Url, I
 async fn request_image(
     client: Arc<dyn HttpClient>,
     capabilities: Capabilities,
-    mut url: reqwest::Url,
+    mut url: url::Url,
 ) -> Result<Vec<u8>, ImageCacheError> {
     for redirects in 0..=MAX_REDIRECTS {
         url = image_url(&capabilities, url.as_str())?;

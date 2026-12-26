@@ -23,6 +23,8 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow};
 use gpui::{App, AppContext as _, ClickEvent, Entity, Global, Subscription, WeakEntity, Window};
+#[cfg(target_family = "wasm")]
+use interpreter as rquickjs_jit;
 use rquickjs::{
     Array, Context as JsContext, Ctx, Error as JsError, Exception, FromJs, Function, Object,
     Persistent, Result as JsResult, Value,
@@ -1083,6 +1085,8 @@ mod dock_api;
 mod entity_api;
 pub(crate) mod host;
 mod host_modules;
+#[cfg(target_family = "wasm")]
+mod interpreter;
 pub(crate) mod js_error;
 mod overlay;
 pub(crate) mod sandbox;
@@ -1332,6 +1336,7 @@ builtin_modules![
 /// anything a script can observe — a process id, a clock, a counter — so it
 /// comes from `RandomState`'s OS-seeded keys, the same secret Rust relies on to
 /// keep hash maps from being collided on purpose.
+#[cfg(not(target_family = "wasm"))]
 fn random_component_state_proof() -> String {
     use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 
@@ -1342,6 +1347,15 @@ fn random_component_state_proof() -> String {
         proof.push_str(&format!("{:016x}", hasher.finish()));
     }
     proof
+}
+
+/// As the native one, from the page's own source of randomness: `RandomState`
+/// has no OS keys there.
+#[cfg(target_family = "wasm")]
+fn random_component_state_proof() -> String {
+    let random = getrandom::u64().and_then(|a| Ok((a, getrandom::u64()?)));
+    let (a, b) = random.expect("a page has a source of randomness");
+    format!("gpui-shell-state-{a:016x}{b:016x}")
 }
 
 type AppEffectInstall =

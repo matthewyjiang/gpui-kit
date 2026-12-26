@@ -55,8 +55,10 @@ use crate::engine::quickjs::js_error;
 use std::{
     cell::Cell,
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+use web_time::Instant;
 
 use rquickjs::{
     Ctx, Function, IntoJs, Object, Promise, Result as JsResult, Value,
@@ -745,7 +747,12 @@ fn spoken_size(bytes: u64) -> String {
 /// which is a process abort and takes the host with it.
 #[allow(dead_code)]
 pub fn max_stack_size_bytes() -> usize {
-    1024 * 1024
+    // A page's module has 1 MiB of stack in all, its own frames included.
+    if cfg!(target_family = "wasm") {
+        256 * 1024
+    } else {
+        1024 * 1024
+    }
 }
 
 /// How long one host call may keep the interpreter before it is cut off.

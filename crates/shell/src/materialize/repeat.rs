@@ -33,8 +33,10 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     f32::consts::TAU,
-    time::{Duration, Instant},
+    time::Duration,
 };
+
+use web_time::Instant;
 
 use gpui::{
     AnyElement, App, Bounds, ContentMask, EntityId, Hsla, IntoElement, Pixels, Refineable,

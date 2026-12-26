@@ -680,6 +680,8 @@ pub(crate) fn spawn_streaming(
     let waiter = killer.clone();
     let command = command.to_owned();
     thread::spawn(move || {
+        #[cfg(target_family = "wasm")]
+        use crate::web::wait_timeout;
         use wait_timeout::ChildExt as _;
 
         let deadline = options
@@ -730,7 +732,7 @@ pub(crate) fn spawn_streaming(
                 error: Some(reason.unwrap_or(error)),
             },
         };
-        let _ = sender.send_blocking(event);
+        let _ = futures_lite::future::block_on(sender.send(event));
     });
 
     Ok(SpawnedProcess {
@@ -777,7 +779,8 @@ fn stream_reader(
         let mut decoder = Utf8Decoder::default();
         let mut splitter = lines.then(LineSplitter::default);
         let mut chunk = vec![0_u8; 64 * 1024];
-        let deliver = |text: String| sender.send_blocking(event(text)).is_ok();
+        let deliver =
+            |text: String| futures_lite::future::block_on(sender.send(event(text))).is_ok();
 
         loop {
             let count = match stream.read(&mut chunk) {
