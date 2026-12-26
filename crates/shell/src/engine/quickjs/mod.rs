@@ -1562,6 +1562,45 @@ impl ShellRuntime {
         })
     }
 
+    /// Loads an application from the source of its one module, without a
+    /// directory.
+    ///
+    /// The module may import the runtime's built-in modules, the component
+    /// catalog and the host's modules. It has no files, so any other import is
+    /// refused. `name` is what errors and stack traces call it.
+    pub fn load_application_source(
+        self: &Rc<Self>,
+        name: &str,
+        source: &str,
+    ) -> Result<LoadedApplication> {
+        anyhow::ensure!(
+            source.len() as u64 <= MAX_MODULE_BYTES,
+            "module `{name}` is {} bytes, over the {MAX_MODULE_BYTES}-byte limit",
+            source.len()
+        );
+        let application = self.next_application();
+        let _application_scope = scope::enter_application(application.clone());
+        let loaded = self.load_source_with_lease(name, source, None, Some(application.clone()));
+        if loaded.is_err() {
+            self.release_application_generation_without_context(&application);
+        }
+        Ok(LoadedApplication {
+            runtime: Rc::downgrade(self),
+            view_type: loaded?,
+            mounted: Cell::new(false),
+        })
+    }
+
+    fn next_application(&self) -> Rc<ApplicationGeneration> {
+        let generation = self.next_application_generation.get();
+        self.next_application_generation.set(
+            generation
+                .checked_add(1)
+                .expect("a shell runtime exhausted its application generations"),
+        );
+        ApplicationGeneration::new(generation)
+    }
+
     /// Creates, initializes and mounts a loaded application as a [`ScriptView`].
     ///
     /// The owner consumes the handle before construction. This makes a failed
@@ -2232,13 +2271,7 @@ impl ShellRuntime {
             .app_modules
             .register_with_dependencies(root.clone(), dependencies);
         let generation = module_lease.generation();
-        let application = ApplicationGeneration::new(self.next_application_generation.get());
-        self.next_application_generation.set(
-            self.next_application_generation
-                .get()
-                .checked_add(1)
-                .expect("a shell runtime exhausted its application generations"),
-        );
+        let application = self.next_application();
 
         let entry = root.join(entry);
         let source = read_module_source(&entry)?;

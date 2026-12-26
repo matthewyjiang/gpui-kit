@@ -162,6 +162,41 @@ fn javascript_imports_a_host_registered_module(cx: &mut TestAppContext) {
     crate::clear_exported_modules();
 }
 
+#[gpui::test]
+fn an_application_loads_from_source_without_a_directory(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    let loaded = runtime
+        .load_application_source(
+            "panel.js",
+            r#"
+            import { View } from "gpui-kit";
+            import { v_flex } from "gpui-base";
+            export default class Panel extends View {
+              render() { return v_flex().child("from memory"); }
+            }
+            "#,
+        )
+        .expect("load source");
+    let window = cx.add_window(|_, _| Empty);
+    let mut context = VisualTestContext::from_window(*window.deref(), cx);
+    let view = context
+        .update(|window, cx| runtime.mount_application(&loaded, window, cx))
+        .expect("mount");
+
+    draw(&mut context, &view);
+    assert!(snapshot_text(&mut context, &view).contains("from memory"));
+
+    let error = runtime
+        .load_application_source(
+            "panel.js",
+            r#"import "./other.js"; export default class {}"#,
+        )
+        .err()
+        .expect("a source without a directory has no files to import");
+    assert!(error.to_string().contains("./other.js"), "{error:#}");
+}
+
 /// An asynchronous host function answers with a promise, and its work runs off
 /// the main thread.
 ///
