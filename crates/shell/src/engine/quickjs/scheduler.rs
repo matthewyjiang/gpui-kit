@@ -174,7 +174,10 @@ fn drain_runtime_job_batch(
 ) -> bool {
     for _ in 0..MAX_JOBS_PER_DRAIN {
         let pending_checkpoint = runtime.pending_nested.borrow().len();
-        match runtime.js_runtime.execute_pending_job() {
+        let metered = runtime.meter.enter();
+        let ran = runtime.js_runtime.execute_pending_job();
+        drop(metered);
+        match ran {
             Ok(true) => {
                 if let Err(error) = runtime.flush_pending_nested_views(window, cx) {
                     tracing::error!("error applying a nested view operation: {error}");
@@ -195,6 +198,9 @@ fn drain_runtime_job_batch(
                 });
                 tracing::error!("error in a promise continuation: {message}");
             }
+        }
+        if runtime.enforce_limits().is_some() {
+            return true;
         }
     }
     !runtime.js_runtime.is_job_pending()
@@ -238,7 +244,10 @@ pub(crate) fn drain_jobs_transactionally(
     }
     for _ in 0..MAX_TRANSACTIONAL_JOBS {
         let pending_checkpoint = runtime.pending_nested.borrow().len();
-        match runtime.js_runtime.execute_pending_job() {
+        let metered = runtime.meter.enter();
+        let ran = runtime.js_runtime.execute_pending_job();
+        drop(metered);
+        match ran {
             Ok(true) => {
                 if let Err(error) = runtime.flush_pending_nested_views(window, cx) {
                     if let Some(terminal) = runtime.job_queue_error() {
@@ -259,6 +268,9 @@ pub(crate) fn drain_jobs_transactionally(
                 });
                 tracing::error!("error in a transactional promise continuation: {message}");
             }
+        }
+        if let Some(error) = runtime.enforce_limits() {
+            return Err(error);
         }
     }
     if runtime.js_runtime.is_job_pending() {
@@ -571,7 +583,10 @@ fn js_spawn<'js>(
             None => finish(&task),
         },
         Err(error) => {
-            tracing::error!("error in gpui.spawn: {}", describe(&ctx, error));
+            // Outside the macro, which skips its arguments when nothing listens:
+            // describing an error is also what counts a full heap.
+            let message = describe(&ctx, error);
+            tracing::error!("error in gpui.spawn: {message}");
             finish(&task);
         }
     }
@@ -1090,10 +1105,8 @@ pub(super) fn stream<'js, E: StreamEvent>(
                                 payload,
                                 context_object(ctx, ContextBinding::Ambient)?,
                             )) {
-                                tracing::error!(
-                                    "error in {api} {name} handler: {}",
-                                    describe(ctx, error)
-                                );
+                                let message = describe(ctx, error);
+                                tracing::error!("error in {api} {name} handler: {message}");
                             }
                         }
                         Ok(())

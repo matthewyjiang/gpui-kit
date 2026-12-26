@@ -86,6 +86,7 @@ pub(crate) mod error;
 #[cfg(not(target_family = "wasm"))]
 pub mod host;
 pub mod host_modules;
+mod limits;
 pub(crate) mod materialize;
 pub mod metrics;
 pub(crate) mod path;
@@ -133,6 +134,7 @@ pub use gpui;
 pub use host_modules::{
     HostArguments, HostError, HostModule, HostObject, HostResult, HostValue, RESERVED_SPECIFIERS,
 };
+pub use limits::{LimitReached, RuntimeLimits};
 pub use metrics::RuntimeMetrics;
 pub use root::{DialogOptions, ShellRoot, ToastLevel, ToastRequest};
 pub use runtime::{

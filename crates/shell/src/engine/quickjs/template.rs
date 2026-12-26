@@ -57,7 +57,7 @@ use crate::engine::quickjs::js_error;
 use rquickjs::{Coerced, Ctx, Function, Persistent, Result as JsResult, Value};
 use smallvec::SmallVec;
 
-use super::{CallbackEntry, ShellRuntime};
+use super::{CallbackEntry, ShellRuntime, sandbox};
 use crate::{
     runtime::ApplicationGeneration,
     scope,
@@ -87,6 +87,8 @@ pub(super) struct Discovery {
     /// Swapped out rather than recorded around, so a template's ids are dense
     /// and start at zero — which is what makes grafting one addition per id.
     saved: SpecArena,
+    /// What the meter had counted when the body started.
+    text: usize,
 }
 
 impl ShellRuntime {
@@ -112,6 +114,7 @@ impl ShellRuntime {
             arity,
             slots: Vec::new(),
             saved,
+            text: self.meter.text(),
         });
         Ok(())
     }
@@ -179,6 +182,7 @@ impl ShellRuntime {
             root,
             discovery.slots,
             discovery.arity,
+            self.meter.text().saturating_sub(discovery.text),
             scope::current_application_generation(),
         ))));
         Ok((templates.len() - 1) as u32)
@@ -236,6 +240,9 @@ impl ShellRuntime {
             let argument = &arguments[slot.argument() as usize];
             values.push(self.slot_value(ctx, &template, slot, argument)?);
         }
+
+        self.meter.count_elements(template.arena().len());
+        sandbox::count_text(ctx, template.text())?;
 
         let root = self.arena.borrow_mut().graft(&template);
         let base = root - template.root();

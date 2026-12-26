@@ -43,6 +43,7 @@ use crate::{
     dependencies::{GitDependencyStore, MaterializedDependency},
     entities::{EntityHandle, EntityStore},
     host_modules::HostValue,
+    limits::{LimitReached, RuntimeLimits},
     metrics::Metrics,
     policy::Policy,
     runtime::{ApplicationGeneration, CallbackArena, CallbackEntry},
@@ -1446,6 +1447,9 @@ pub struct ShellRuntime {
     /// pending-job removal, so terminal quarantine is the only way to prevent
     /// the unfinished wave from later running under another view.
     terminal_job_error: RefCell<Option<String>>,
+    /// See [`Self::set_limits`].
+    meter: Rc<sandbox::Meter>,
+    on_limit: RefCell<Option<Box<dyn FnOnce(LimitReached)>>>,
     /// What the runtime is spending. See [`Self::metrics`].
     metrics: Metrics,
     /// An HTTP client supplied by tests that exercise a loopback server.
@@ -1774,7 +1778,9 @@ impl ShellRuntime {
         // where they are applied. A runaway script must not be able to hold the
         // UI thread (§19.3). The heap is deliberately unbounded; see `sandbox`.
         js_runtime.set_max_stack_size(sandbox::max_stack_size_bytes());
-        js_runtime.set_interrupt_handler(Some(Box::new(sandbox::interrupt_handler())));
+        let meter = Rc::new(sandbox::Meter::default());
+        js_runtime.set_interrupt_handler(Some(Box::new(sandbox::interrupt_handler(meter.clone()))));
+        context.with(|ctx| sandbox::watch_memory(&ctx, &meter));
 
         let runtime = Rc::new(Self {
             callbacks: RefCell::new(CallbackArena::default()),
@@ -1798,6 +1804,8 @@ impl ShellRuntime {
             panel_scripts: RefCell::new(HashMap::new()),
             active_context: Cell::new(None),
             terminal_job_error: RefCell::new(None),
+            meter,
+            on_limit: RefCell::new(None),
             metrics: Metrics::default(),
             #[cfg(test)]
             test_http_client: RefCell::new(None),
@@ -2073,6 +2081,66 @@ impl ShellRuntime {
         self.editor_files.set(enabled);
     }
 
+    /// Bounds what this runtime's scripts may use, for a host that runs
+    /// applications it didn't write.
+    ///
+    /// Without this, a call that runs too long fails alone and the heap has no
+    /// ceiling. With it, a script that passes any limit stops the runtime: its
+    /// tasks end, no script of it runs again, and every call answers with an
+    /// error. `on_reached` then hears which limit it was, once, while the call
+    /// that passed it is still on the stack, so it may only note the fact.
+    /// Dropping the runtime and its views, and making a new one, starts the
+    /// application again.
+    ///
+    /// Call it before loading an application.
+    pub fn set_limits(
+        &self,
+        limits: RuntimeLimits,
+        on_reached: impl FnOnce(LimitReached) + 'static,
+    ) {
+        if let Some(bytes) = limits.memory {
+            self.js_runtime.set_memory_limit(bytes);
+        }
+        self.meter.set_limits(limits);
+        *self.on_limit.borrow_mut() = Some(Box::new(on_reached));
+    }
+
+    /// Tells `on_running` when script starts and stops running, so that a host
+    /// can record which of its applications is running.
+    ///
+    /// It hears `true` before the outermost call into script and `false` once
+    /// that call has ended, however it ended. A promise continuation is a call
+    /// of its own. It must not call back into this runtime.
+    pub fn on_running(&self, on_running: impl Fn(bool) + 'static) {
+        self.meter.set_on_running(Rc::new(on_running));
+    }
+
+    /// Stops the runtime if a script has passed one of its limits, and answers
+    /// with the error for it.
+    ///
+    /// Only between calls: stopping releases script values, which needs the
+    /// lock a running call holds.
+    fn enforce_limits(&self) -> Option<anyhow::Error> {
+        let limit = self.meter.reached()?;
+        if !self.meter.is_idle() {
+            return None;
+        }
+        if self.terminal_job_error.borrow().is_none() {
+            self.stop(format!("The script was stopped: {limit}."), limit);
+        }
+        self.job_queue_error()
+    }
+
+    /// Runs no script again, and tells the host why.
+    fn stop(&self, message: String, limit: LimitReached) {
+        *self.terminal_job_error.borrow_mut() = Some(message);
+        scheduler::shutdown(self);
+        let on_limit = self.on_limit.borrow_mut().take();
+        if let Some(on_limit) = on_limit {
+            on_limit(limit);
+        }
+    }
+
     pub(crate) fn set_global(self: &Rc<Self>, cx: &mut App) {
         cx.set_global(RuntimeGlobal(Rc::downgrade(self)));
     }
@@ -2236,8 +2304,7 @@ impl ShellRuntime {
                        script runtime was disabled so pending work cannot cross view authority"
             .to_owned();
         if self.terminal_job_error.borrow().is_none() {
-            *self.terminal_job_error.borrow_mut() = Some(message.clone());
-            scheduler::shutdown(self);
+            self.stop(message.clone(), LimitReached::Jobs);
         }
         anyhow!(message)
     }
@@ -5317,6 +5384,7 @@ impl ShellRuntime {
         }
         let pending_checkpoint = self.pending_nested.borrow().len();
         sandbox::begin_host_execution();
+        let metered = self.meter.enter();
         let result = self.context.with(|ctx| {
             // Restored rather than cleared, because a `with_js` reached from
             // inside a host call is the case this exists for.
@@ -5328,8 +5396,12 @@ impl ShellRuntime {
             self.active_context.set(outer);
             produced
         });
+        drop(metered);
+        let stopped = self.enforce_limits();
         match result {
-            Ok(value) => Ok(value),
+            // A call that passed a limit without being cut off has an answer,
+            // but nothing may act on it.
+            Ok(value) => stopped.map_or(Ok(value), Err),
             Err(error) => {
                 self.pending_nested
                     .borrow_mut()
@@ -5389,7 +5461,7 @@ impl ShellRuntime {
             }
         };
 
-        let node = self.arena.borrow_mut().push(Component::Div);
+        let node = self.push_node(Component::Div);
         self.arena
             .borrow_mut()
             .claim(node)
@@ -5411,7 +5483,8 @@ impl ShellRuntime {
             ));
         }
 
-        let node = self.arena.borrow_mut().push(Component::Div);
+        sandbox::count_text(ctx, group.len())?;
+        let node = self.push_node(Component::Div);
         self.arena
             .borrow_mut()
             .claim(node)
@@ -5458,6 +5531,7 @@ impl ShellRuntime {
     }
 
     fn push_node(&self, component: Component) -> SpecId {
+        self.meter.count_elements(1);
         self.arena.borrow_mut().push(component)
     }
 
@@ -7632,6 +7706,7 @@ impl ShellRuntime {
                         "markdown" => crate::spec::TextViewFormat::Markdown,
                         _ => return Err(js_error::type_error(&ctx, "TextView format must be html or markdown")),
                     };
+                    sandbox::count_text(&ctx, text.len())?;
                     Ok(upgrade(&text_view_runtime, &ctx)?.push_node(Component::TextView(
                         crate::spec::TextViewSpec {
                             id: id.into(),
@@ -9274,6 +9349,7 @@ fn text_constructor(
     globals.set(
         name,
         Func::from(move |ctx: Ctx<'_>, value: String| -> JsResult<SpecId> {
+            sandbox::count_text(&ctx, value.len())?;
             Ok(upgrade(&runtime, &ctx)?.push_node(build(value)))
         }),
     )
@@ -9297,6 +9373,7 @@ fn indexed_constructor(
         name,
         Func::from(
             move |ctx: Ctx<'_>, value: String, index: usize| -> JsResult<SpecId> {
+                sandbox::count_text(&ctx, value.len())?;
                 Ok(upgrade(&runtime, &ctx)?.push_node(build(value, index)))
             },
         ),
@@ -9696,6 +9773,7 @@ fn component_data_from_js<'js>(
     }
     if let Some(v) = value.as_string() {
         let v = v.to_string()?;
+        sandbox::count_text(ctx, v.len())?;
         budget.string_bytes = budget.string_bytes.saturating_add(v.len());
         if budget.string_bytes > MAX_COMPONENT_DATA_STRING_BYTES {
             return Err(js_error::range_error(
@@ -10513,7 +10591,9 @@ fn bridge(ctx: &Ctx<'_>, value: &Value<'_>) -> JsResult<Bridged> {
     } else if let Some(number) = value.as_number() {
         Bridged::Number(number)
     } else if let Some(text) = value.as_string() {
-        Bridged::Str(text.to_string()?)
+        let text = text.to_string()?;
+        sandbox::count_text(ctx, text.len())?;
+        Bridged::Str(text)
     } else if let Some(background) = value
         .as_object()
         .map(|object| background_object(ctx, object))

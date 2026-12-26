@@ -13,6 +13,7 @@ mod dock;
 mod fs;
 mod host_api;
 mod http_request;
+mod limits;
 mod network;
 mod process;
 mod render;

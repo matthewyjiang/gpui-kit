@@ -34,7 +34,7 @@
 //!
 //! ```ignore
 //! js_runtime.set_max_stack_size(sandbox::max_stack_size_bytes());
-//! js_runtime.set_interrupt_handler(Some(Box::new(sandbox::interrupt_handler())));
+//! js_runtime.set_interrupt_handler(Some(Box::new(sandbox::interrupt_handler(meter))));
 //! ```
 //!
 //! One more, and it is the stronger half of the dynamic-code policy: QuickJS
@@ -53,7 +53,9 @@
 
 use crate::engine::quickjs::js_error;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -61,13 +63,14 @@ use std::{
 use web_time::Instant;
 
 use rquickjs::{
-    Ctx, Function, IntoJs, Object, Promise, Result as JsResult, Value,
+    Ctx, Function, IntoJs, JsLifetime, Object, Promise, Result as JsResult, Value,
     function::{Args, Func, Opt, Rest},
     object::Accessor,
 };
 
 use crate::{
     capability::CapabilityError,
+    limits::{LimitReached, RuntimeLimits, Share},
     scope::{self, ScopePhase},
 };
 
@@ -675,8 +678,9 @@ fn granted_env<'js>(ctx: Ctx<'js>) -> JsResult<Object<'js>> {
 // needs a large data set simply has it. A ceiling here turned exactly that
 // case — a file tree of a few hundred thousand entries — into a broken
 // application that only a restart could recover, long before the machine was
-// short of anything. A host that embeds untrusted plugins and wants a bound can
-// set one on its own runtime; the report below explains it when it is hit.
+// short of anything. A host that embeds untrusted plugins and wants a bound
+// sets one with `ShellRuntime::set_limits`; the report below explains it when
+// it is hit.
 
 /// A heap that has reached this share of its ceiling is the likely reason a
 /// value that is not an error was thrown.
@@ -692,11 +696,15 @@ pub(super) fn explain_out_of_memory(ctx: &Ctx<'_>, message: Option<&str>) -> Opt
     let advice = "Keep less data in script — derive values instead of storing them on every \
                   item — or move a large data set into a host module.";
     let (used, limit) = heap_usage(ctx)?;
-    match (message, limit) {
-        (Some("out of memory"), Some(limit)) => Some(reached(limit, advice)),
-        (None, Some(limit)) if used as f64 >= limit as f64 * NEARLY_FULL => {
-            Some(reached(limit, advice))
+    let full = |limit: u64| {
+        if let Some(meter) = ctx.userdata::<MeterOf>() {
+            meter.0.reach(LimitReached::Memory(limit as usize));
         }
+        Some(reached(limit, advice))
+    };
+    match (message, limit) {
+        (Some("out of memory"), Some(limit)) => full(limit),
+        (None, Some(limit)) if used as f64 >= limit as f64 * NEARLY_FULL => full(limit),
         (Some("out of memory"), None) => Some(format!(
             "The script ran out of memory: the system could not allocate more.\n{advice}"
         )),
@@ -757,45 +765,195 @@ pub fn max_stack_size_bytes() -> usize {
 
 /// How long one host call may keep the interpreter before it is cut off.
 ///
-/// These are a watchdog for a script that will never return — an endless loop,
-/// a recursion that never bottoms out — not a performance target. Cutting off a
-/// call that would have finished is the worst outcome available: the render or
-/// the task is lost, the view shows an error, and the work has to start over.
-/// A slow call that completes only costs frames. So the limits sit well past
-/// anything a working application takes, and a call that is merely slow is
-/// reported in the log at `warn_after` instead, where its author will see it.
-///
-/// Kept private: the numbers are policy, not API, and tests need a version with
-/// a millisecond deadline so they finish quickly.
-#[derive(Clone, Copy)]
-struct Budgets {
-    /// Render and layout run inside GPUI's frame, so the window is frozen for
-    /// as long as they take; this is the tightest limit.
-    render: Duration,
-    /// An event handler or a resumed task may legitimately do real work.
-    event: Duration,
-    /// Module evaluation at startup, which happens outside any call scope.
-    detached: Duration,
+/// The defaults are a watchdog for a script that will never return — an endless
+/// loop, a recursion that never bottoms out — not a performance target. Cutting
+/// off a call that would have finished is the worst outcome available: the
+/// render or the task is lost, the view shows an error, and the work has to
+/// start over. A slow call that completes only costs frames. So they sit well
+/// past anything a working application takes, and a call that is merely slow is
+/// reported in the log at `warn_after` instead, where its author will see it. A
+/// host may set tighter ones with `ShellRuntime::set_limits`.
+fn budget(limits: &RuntimeLimits, phase: Option<ScopePhase>) -> LimitReached {
+    match phase {
+        // Inside GPUI's frame, so the window is frozen for as long as they take.
+        Some(ScopePhase::Render | ScopePhase::Layout) => LimitReached::Render(limits.render),
+        // May legitimately do real work.
+        Some(ScopePhase::Event | ScopePhase::Task) => LimitReached::Event(limits.event),
+        // Module evaluation, which happens outside any call scope.
+        None => LimitReached::Detached(limits.detached),
+    }
 }
 
-impl Default for Budgets {
-    fn default() -> Self {
-        Self {
-            render: Duration::from_secs(2),
-            event: Duration::from_secs(5),
-            detached: Duration::from_secs(10),
+/// Script time is added up in stretches this many times shorter than the
+/// window, so a window holds few of them.
+const SLICES: u32 = 50;
+
+/// What the scripts of one runtime have used, against its limits.
+#[derive(Default)]
+pub(super) struct Meter {
+    limits: Cell<RuntimeLimits>,
+    /// Whether a limit that is passed stops the runtime, or only the call.
+    stops: Cell<bool>,
+    reached: Cell<Option<LimitReached>>,
+    depth: Cell<u32>,
+    /// When the outermost of the calls in progress began.
+    entered: Cell<Option<Instant>>,
+    /// Finished calls, newest last: when each stretch began, and its script time.
+    slices: RefCell<VecDeque<(Instant, Duration)>>,
+    on_running: RefCell<Option<Rc<dyn Fn(bool)>>>,
+    /// What the outermost of the calls in progress has described.
+    elements: Cell<usize>,
+    text: Cell<usize>,
+}
+
+impl Meter {
+    pub(super) fn set_limits(&self, limits: RuntimeLimits) {
+        self.limits.set(limits);
+        self.stops.set(true);
+    }
+
+    pub(super) fn reached(&self) -> Option<LimitReached> {
+        self.reached.get()
+    }
+
+    fn reach(&self, limit: LimitReached) {
+        if self.stops.get() && self.reached.get().is_none() {
+            self.reached.set(Some(limit));
+        }
+    }
+
+    pub(super) fn set_on_running(&self, on_running: Rc<dyn Fn(bool)>) {
+        *self.on_running.borrow_mut() = Some(on_running);
+    }
+
+    fn tell_running(&self, running: bool) {
+        let on_running = self.on_running.borrow().clone();
+        if let Some(on_running) = on_running {
+            on_running(running);
+        }
+    }
+
+    /// Counts the time until the guard drops as script time.
+    pub(super) fn enter(&self) -> Metered<'_> {
+        if self.depth.replace(self.depth.get() + 1) == 0 {
+            self.tell_running(true);
+            self.entered.set(Some(Instant::now()));
+            self.elements.set(0);
+            self.text.set(0);
+        }
+        Metered(self)
+    }
+
+    /// Counts described elements.
+    pub(super) fn count_elements(&self, count: usize) {
+        self.elements.set(self.elements.get().saturating_add(count));
+        let limit = self.limits.get().elements;
+        if let Some(limit) = limit.filter(|limit| self.elements.get() > *limit) {
+            self.reach(LimitReached::Elements(limit));
+        }
+    }
+
+    /// Counts bytes of text put in elements.
+    fn count_text(&self, bytes: usize) {
+        self.text.set(self.text.get().saturating_add(bytes));
+        let limit = self.limits.get().text;
+        if let Some(limit) = limit.filter(|limit| self.text.get() > *limit) {
+            self.reach(LimitReached::Text(limit));
+        }
+    }
+
+    /// Bytes of text the outermost of the calls in progress has described.
+    pub(super) fn text(&self) -> usize {
+        self.text.get()
+    }
+
+    /// Whether no script is running.
+    pub(super) fn is_idle(&self) -> bool {
+        self.depth.get() == 0
+    }
+
+    /// The share, once the calls up to now have used more than it.
+    fn overspent(&self) -> Option<LimitReached> {
+        let Share { spent, window } = self.limits.get().share?;
+        let mut slices = self.slices.borrow_mut();
+        while slices
+            .front()
+            .is_some_and(|(began, _)| began.elapsed() > window)
+        {
+            slices.pop_front();
+        }
+        let finished: Duration = slices.iter().map(|(_, time)| *time).sum();
+        let running = self.entered.get().map_or(Duration::ZERO, |at| at.elapsed());
+        (finished + running > spent).then_some(LimitReached::Share { spent, window })
+    }
+
+    fn leave(&self) {
+        self.depth.set(self.depth.get() - 1);
+        if self.depth.get() > 0 {
+            return;
+        }
+        self.count();
+        self.tell_running(false);
+    }
+
+    fn count(&self) {
+        let (Some(entered), Some(share)) = (self.entered.take(), self.limits.get().share) else {
+            return;
+        };
+        let time = entered.elapsed();
+        {
+            let mut slices = self.slices.borrow_mut();
+            match slices.back_mut() {
+                Some((began, total)) if began.elapsed() < share.window / SLICES => *total += time,
+                _ => slices.push_back((entered, time)),
+            }
+        }
+        if let Some(limit) = self.overspent() {
+            self.reach(limit);
         }
     }
 }
 
-impl Budgets {
-    fn limit(&self, phase: Option<ScopePhase>) -> Duration {
-        match phase {
-            Some(ScopePhase::Render | ScopePhase::Layout) => self.render,
-            Some(ScopePhase::Event | ScopePhase::Task) => self.event,
-            None => self.detached,
-        }
+/// See [`Meter::enter`].
+pub(super) struct Metered<'a>(&'a Meter);
+
+impl Drop for Metered<'_> {
+    fn drop(&mut self) {
+        self.0.leave();
     }
+}
+
+/// The meter of the runtime a context belongs to.
+struct MeterOf(Rc<Meter>);
+
+// SAFETY: it holds no JavaScript value, so it has no lifetime to change.
+unsafe impl<'js> JsLifetime<'js> for MeterOf {
+    type Changed<'to> = MeterOf;
+}
+
+/// Counts text that goes into an element, and refuses it once a limit is
+/// passed. The element's copy isn't in the JavaScript heap.
+pub(super) fn count_text(ctx: &Ctx<'_>, bytes: usize) -> JsResult<()> {
+    let Some(meter) = ctx.userdata::<MeterOf>() else {
+        return Ok(());
+    };
+    meter.0.count_text(bytes);
+    refuse_past_limit(ctx, &meter.0)
+}
+
+pub(super) fn refuse_past_limit(ctx: &Ctx<'_>, meter: &Meter) -> JsResult<()> {
+    match meter.reached() {
+        Some(limit) => Err(js_error::range_error(
+            ctx,
+            &format!("The script was stopped: {limit}."),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Lets an error from a full heap be counted for the runtime it belongs to.
+pub(super) fn watch_memory(ctx: &Ctx<'_>, meter: &Rc<Meter>) {
+    let _ = ctx.store_userdata(MeterOf(meter.clone()));
 }
 
 /// When a call that is still running is worth a warning: a render past a few
@@ -829,8 +987,8 @@ fn spoken(duration: Duration) -> String {
 /// The engine owns the `Runtime`, so it has to install this — see the module
 /// header.
 #[allow(dead_code)]
-pub fn interrupt_handler() -> impl FnMut() -> bool + 'static {
-    deadline(Budgets::default())
+pub(super) fn interrupt_handler(meter: Rc<Meter>) -> impl FnMut() -> bool + 'static {
+    deadline(meter)
 }
 
 thread_local! {
@@ -871,7 +1029,7 @@ enum ExecutionWindow {
 #[derive(Clone, Copy)]
 struct Interruption {
     phase: Option<ScopePhase>,
-    budget: Duration,
+    limit: LimitReached,
 }
 
 thread_local! {
@@ -886,8 +1044,19 @@ pub(super) fn explain_interruption(message: &str) -> Option<String> {
     if message != "interrupted" {
         return None;
     }
-    let Interruption { phase, budget } = INTERRUPTION.with(Cell::take)?;
-    let limit = spoken(budget);
+    let Interruption { phase, limit } = INTERRUPTION.with(Cell::take)?;
+    let limit = match limit {
+        LimitReached::Render(limit)
+        | LimitReached::Event(limit)
+        | LimitReached::Detached(limit) => spoken(limit),
+        LimitReached::Share { .. }
+        | LimitReached::Memory(_)
+        | LimitReached::Elements(_)
+        | LimitReached::Text(_)
+        | LimitReached::Jobs => {
+            return Some(format!("The script was stopped: {limit}."));
+        }
+    };
     Some(match phase {
         Some(ScopePhase::Render) => format!(
             "render() ran for {limit} without returning and was stopped.\n\
@@ -917,7 +1086,7 @@ pub(super) fn explain_interruption(message: &str) -> Option<String> {
     })
 }
 
-fn deadline(budgets: Budgets) -> impl FnMut() -> bool + 'static {
+fn deadline(meter: Rc<Meter>) -> impl FnMut() -> bool + 'static {
     let mut window = None;
     let mut started = Instant::now();
     let mut warned = false;
@@ -936,7 +1105,13 @@ fn deadline(budgets: Budgets) -> impl FnMut() -> bool + 'static {
         }
 
         let phase = scope::current_phase();
-        let budget = budgets.limit(phase);
+        let limit = budget(&meter.limits.get(), phase);
+        let (LimitReached::Render(budget)
+        | LimitReached::Event(budget)
+        | LimitReached::Detached(budget)) = limit
+        else {
+            return false;
+        };
         let elapsed = started.elapsed();
 
         // Said while the call is still running, because a call that finishes
@@ -951,12 +1126,14 @@ fn deadline(budgets: Budgets) -> impl FnMut() -> bool + 'static {
             );
         }
 
-        let expired = elapsed > budget;
-        if expired {
-            INTERRUPTION
-                .with(|interruption| interruption.set(Some(Interruption { phase, budget })));
+        let passed = (meter.reached.get())
+            .or_else(|| (elapsed > budget).then_some(limit))
+            .or_else(|| meter.overspent());
+        if let Some(limit) = passed {
+            meter.reach(limit);
+            INTERRUPTION.with(|interruption| interruption.set(Some(Interruption { phase, limit })));
         }
-        expired
+        passed.is_some()
     }
 }
 
@@ -1206,11 +1383,15 @@ mod tests {
 
     fn interrupting_runtime(budget: Duration) -> JsRuntime {
         let runtime = JsRuntime::new().unwrap();
-        runtime.set_interrupt_handler(Some(Box::new(deadline(Budgets {
-            render: budget,
-            event: budget,
-            detached: budget,
-        }))));
+        runtime.set_interrupt_handler(Some(Box::new(deadline(Rc::new(Meter {
+            limits: Cell::new(
+                RuntimeLimits::new()
+                    .render(budget)
+                    .event(budget)
+                    .detached(budget),
+            ),
+            ..Default::default()
+        })))));
         runtime
     }
 
@@ -1342,7 +1523,7 @@ mod tests {
 
     #[test]
     fn the_render_budget_is_tighter_than_the_event_budget() {
-        let budgets = Budgets::default();
+        let budgets = RuntimeLimits::default();
         assert!(budgets.render < budgets.event);
         assert!(budgets.event < budgets.detached);
     }

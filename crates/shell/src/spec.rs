@@ -1044,6 +1044,8 @@ pub(crate) struct Template {
     root: SpecId,
     slots: Vec<Slot>,
     arity: usize,
+    /// Bytes of text each instance holds a copy of.
+    text: usize,
     /// The application whose script defined it.
     ///
     /// A template outlives every render, which is the point of it, so nothing
@@ -1061,6 +1063,7 @@ impl Template {
         root: SpecId,
         slots: Vec<Slot>,
         arity: usize,
+        text: usize,
         application: Option<Rc<crate::runtime::ApplicationGeneration>>,
     ) -> Self {
         Self {
@@ -1068,6 +1071,7 @@ impl Template {
             root,
             slots,
             arity,
+            text,
             application,
         }
     }
@@ -1096,6 +1100,10 @@ impl Template {
 
     pub(crate) fn arity(&self) -> usize {
         self.arity
+    }
+
+    pub(crate) fn text(&self) -> usize {
+        self.text
     }
 }
 
@@ -1918,7 +1926,7 @@ mod tests {
     fn a_graft_carries_heights_and_frees_its_root() {
         let mut source = SpecArena::new();
         let root = chain(&mut source, 3);
-        let template = Template::new(source, root, Vec::new(), 0, None);
+        let template = Template::new(source, root, Vec::new(), 0, 0, None);
 
         let mut arena = SpecArena::new();
         let before = arena.push(Component::Div);
