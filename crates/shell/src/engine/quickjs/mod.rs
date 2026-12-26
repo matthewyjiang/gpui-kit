@@ -2558,10 +2558,10 @@ impl ShellRuntime {
 
         let view =
             cx.new(|cx| ScriptView::nested(self.clone(), object, policy.clone(), cx.entity_id()));
-        let handle = match self
+        let created = self
             .entities()
-            .create_view(view.clone(), application.clone(), self)
-        {
+            .create_view(view.clone(), application.clone(), self);
+        let handle = match created {
             Ok(handle) => handle,
             Err(_) => {
                 self.rollback_retained_since(entity_checkpoint, task_checkpoint, cx);

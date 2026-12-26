@@ -277,3 +277,30 @@ fn text_is_counted_across_elements(cx: &mut TestAppContext) {
         [LimitReached::Text(1000)]
     );
 }
+
+/// The view that is one too many is dropped while the store of views is not
+/// borrowed: dropping it reaches back into that store.
+#[gpui::test]
+fn views_past_the_most_a_runtime_holds_are_an_error(cx: &mut TestAppContext) {
+    cx.update(crate::init);
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    let source = r#"
+        import { View, div } from "gpui-kit";
+        export default class Probe extends View {
+          init(_props, cx) { this.child = cx.new(Probe); }
+          render() { return div(); }
+        }
+    "#;
+    let view_type = runtime.load_source("views.js", source).expect("load");
+    let window = cx.add_window(|_, _| Empty);
+    let mut context = VisualTestContext::from_window(*window.deref(), cx);
+
+    let made =
+        context.update(|window, cx| runtime.instantiate_view(&view_type, window, cx).map(drop));
+
+    let error = made.expect_err("a view that makes itself has no end");
+    assert!(
+        error.to_string().contains("retained entity limit"),
+        "{error:#}"
+    );
+}
