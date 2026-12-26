@@ -37,7 +37,7 @@ gpui-fast = [
     "gpui-kit/gpui-fast",
     "gpui-webview?/gpui-fast",
 ]
-default = ["gpui-pre", "quickjs", "jit", "components", "webview"]
+default = ["gpui-pre", "quickjs", "jit", "crypto", "zlib", "components", "webview"]
 # The `gpui-component` catalog (`gpui_shell::components`), which scripts import
 # as `"gpui-component"`. Without it the runtime binds `gpui-base` only and does
 # not depend on the styled component library at all.
@@ -59,6 +59,11 @@ quickjs = [
 # Compile hot script functions to native code. Without it, and always in a
 # browser, scripts run in QuickJS's interpreter and Cranelift isn't built.
 jit = ["quickjs", "dep:rquickjs-jit"]
+# Standard modules a host can leave out, with what they depend on, when its
+# scripts don't use them: `"crypto"`, with the global of that name, and `"zlib"`.
+# A browser has neither.
+crypto = ["quickjs", "quickjs-jit-stdlib?/crypto"]
+zlib = ["quickjs", "quickjs-jit-stdlib?/zlib"]
 
 [dependencies]
 gpui = { workspace = true, optional = true }
@@ -110,7 +115,7 @@ gpui-component = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 rquickjs-jit = { package = "quickjs-jit-runtime", version = "=0.15.0", features = ["compiler"], optional = true }
-quickjs-jit-stdlib = { version = "=0.15.0", default-features = false, features = ["crypto", "url", "zlib"], optional = true }
+quickjs-jit-stdlib = { version = "=0.15.0", default-features = false, features = ["url"], optional = true }
 cap-std = "4.0.3"
 fs2 = "0.4"
 wait-timeout = "0.2"

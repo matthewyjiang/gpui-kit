@@ -4,6 +4,7 @@ use gpui::{IntoElement as _, TestAppContext, VisualTestContext};
 
 use crate::ShellRuntime;
 
+#[cfg(all(feature = "crypto", feature = "zlib"))]
 const PURE_MODULES: &str = r#"
 import { div, View } from "gpui-kit";
 import { v_flex } from "gpui-base";
@@ -31,6 +32,7 @@ export default class Probe extends View {
 }
 "#;
 
+#[cfg(all(feature = "crypto", feature = "zlib"))]
 #[gpui::test]
 fn llrt_pure_modules_execute_inside_the_shell_runtime(cx: &mut TestAppContext) {
     cx.update(crate::init);
@@ -181,6 +183,31 @@ fn node_prefixed_modules_are_not_part_of_the_shell_contract() {
         )
         .expect_err("the shell must not advertise Node.js module names");
     assert!(error.to_string().contains("node:buffer"), "{error:#}");
+}
+
+#[cfg(not(any(feature = "crypto", feature = "zlib")))]
+#[test]
+fn modules_are_absent_without_their_feature() {
+    let runtime = ShellRuntime::new_isolated().expect("runtime");
+    for name in ["crypto", "zlib"] {
+        let error = runtime
+            .load_source(
+                "absent.js",
+                &format!(r#"import * as absent from "{name}"; export default absent;"#),
+            )
+            .expect_err("a module left out of the build can't be imported");
+        assert!(error.to_string().contains(name), "{error:#}");
+    }
+
+    runtime
+        .load_source(
+            "url.js",
+            r#"import { URL } from "url";
+               if (new URL("https://example.com/a").hostname !== "example.com") throw new Error();
+               if (globalThis.crypto !== undefined) throw new Error("crypto");
+               export default class {}"#,
+        )
+        .expect("the other modules stay");
 }
 
 #[test]

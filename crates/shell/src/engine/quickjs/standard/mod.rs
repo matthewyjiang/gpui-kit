@@ -36,7 +36,7 @@ const USER_AGENT: &str = concat!("gpui-shell/", env!("CARGO_PKG_VERSION"));
 pub(super) const NAMES: &[&str] = &[
     "buffer",
     "console",
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "crypto", not(target_family = "wasm")))]
     "crypto",
     "fs/promises",
     "net",
@@ -47,7 +47,7 @@ pub(super) const NAMES: &[&str] = &[
     "url",
     #[cfg(not(target_family = "wasm"))]
     "websocket",
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(feature = "zlib", not(target_family = "wasm")))]
     "zlib",
 ];
 
@@ -70,24 +70,26 @@ pub(super) fn loader() -> ModuleLoader {
         .with_module("process", process::ProcessModule);
     #[cfg(not(target_family = "wasm"))]
     let loader = loader
-        .with_module("crypto", quickjs_jit_stdlib::crypto::CryptoModule)
         .with_module("url", quickjs_jit_stdlib::url::UrlModule)
-        .with_module("websocket", websocket::WebSocketModule)
-        .with_module("zlib", quickjs_jit_stdlib::zlib::ZlibModule);
+        .with_module("websocket", websocket::WebSocketModule);
+    #[cfg(all(feature = "zlib", not(target_family = "wasm")))]
+    let loader = loader.with_module("zlib", quickjs_jit_stdlib::zlib::ZlibModule);
+    #[cfg(all(feature = "crypto", not(target_family = "wasm")))]
+    let loader = loader.with_module("crypto", quickjs_jit_stdlib::crypto::CryptoModule);
     loader
 }
 
 pub(super) fn install(ctx: &Ctx<'_>) -> Result<()> {
     // Order is significant: URL and Crypto consume Buffer-compatible byte
     // classes installed by the first initializer.
-    #[cfg(not(target_family = "wasm"))]
-    quickjs_jit_stdlib::init(ctx)?;
+    quickjs_jit_stdlib::buffer::init(ctx)?;
+    // `File` needs `SystemTime`, which a page doesn't have.
     #[cfg(target_family = "wasm")]
-    {
-        quickjs_jit_stdlib::buffer::init(ctx)?;
-        // `File` needs `SystemTime`, which a page doesn't have.
-        ctx.globals().remove("File")?;
-    }
+    ctx.globals().remove("File")?;
+    #[cfg(not(target_family = "wasm"))]
+    quickjs_jit_stdlib::url::init(ctx)?;
+    #[cfg(all(feature = "crypto", not(target_family = "wasm")))]
+    quickjs_jit_stdlib::crypto::init(ctx)?;
     console::install(ctx)?;
     encoding::install(ctx)?;
     super::sandbox::install_process(ctx)?;

@@ -492,6 +492,12 @@ mod tests {
     fn the_reserved_names_are_every_specifier_that_resolves_first() {
         let mut resolving_first: Vec<&str> = super::super::builtin_specifier_list();
         resolving_first.extend_from_slice(super::super::standard::NAMES);
+        // Reserved in every build, so that a host's module can't change its
+        // meaning with a feature.
+        #[cfg(not(feature = "crypto"))]
+        resolving_first.push("crypto");
+        #[cfg(not(feature = "zlib"))]
+        resolving_first.push("zlib");
         resolving_first.sort_unstable();
 
         let mut reserved = host_modules::RESERVED_SPECIFIERS.to_vec();
